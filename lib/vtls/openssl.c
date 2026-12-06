@@ -3608,8 +3608,28 @@ static CURLcode ossl_init_ssl(struct ossl_ctx *octx,
   }
 #endif /* HAVE_SSL_SET1_ECH_CONFIG_LIST */
 
-  return ossl_init_session_and_alpns(octx, cf, data, peer,
-                                     alpns_requested, sess_reuse_cb);
+  {
+    CURLcode result = ossl_init_session_and_alpns(octx, cf, data, peer,
+                                                  alpns_requested,
+                                                  sess_reuse_cb);
+    if(result)
+      return result;
+  }
+
+  /* give the application a chance to set up the connection's SSL, after
+     libcurl's own setup of it and before the handshake (CURLOPT_SSL_FUNCTION) */
+  if(data->set.ssl.fssl) {
+    CURLcode result;
+    Curl_set_in_callback(data, TRUE);
+    result = (*data->set.ssl.fssl)(data, octx->ssl, data->set.ssl.fsslctxp);
+    Curl_set_in_callback(data, FALSE);
+    if(result) {
+      failf(data, "error signaled by ssl callback");
+      return result;
+    }
+  }
+
+  return CURLE_OK;
 }
 
 static CURLcode ossl_init_method(struct Curl_cfilter *cf,

@@ -260,6 +260,8 @@ struct ssl_config_data {
   long certverifyresult; /* result from the certificate verification */
   curl_ssl_ctx_callback fsslctx; /* function to initialize ssl ctx */
   void *fsslctxp;        /* parameter for call back */
+  curl_ssl_ctx_callback fssl; /* function to initialize each connection's
+                                 ssl (CURLOPT_SSL_FUNCTION), with fsslctxp */
   char *cert_type; /* format for certificate (default: PEM) */
   char *key; /* private key filename */
   struct curl_blob *key_blob;

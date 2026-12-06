@@ -2256,6 +2256,19 @@ typedef enum {
   /* parse HTTP/1 response headers leniently: a bitmask of CURLHTTPLENIENT_* */
   CURLOPT(CURLOPT_HTTP_LENIENT, CURLOPTTYPE_LONG, 329),
 
+  /* Set the per-connection SSL callback function, currently only for the
+     OpenSSL backend (BoringSSL, AWS-LC and OpenSSL alike): it must match the
+     curl_ssl_ctx_callback prototype, and its second argument is the
+     connection's SSL, not an SSL_CTX. libcurl calls it once per TLS
+     connection, after its own setup of that SSL (SNI, ECH, session reuse,
+     ALPN) and before the handshake starts, so what it sets is what the
+     ClientHello carries; its third argument is the CURLOPT_SSL_CTX_DATA
+     pointer. The SSL stays libcurl's: the callback must not free it or keep
+     it past its return. It returns CURLE_OK, or an error code, which fails
+     the connection with that code. (Numbers 330-339 are left for other
+     Crane fork options.) */
+  CURLOPT(CURLOPT_SSL_FUNCTION, CURLOPTTYPE_FUNCTIONPOINT, 340),
+
   CURLOPT_LASTENTRY /* the last unused */
 } CURLoption;
 

@@ -2685,6 +2685,16 @@ static CURLcode setopt_func(struct Curl_easy *data, CURLoption option,
     else
 #endif
       return CURLE_NOT_BUILT_IN;
+  case CURLOPT_SSL_FUNCTION:
+    /*
+     * Set a per-connection SSL callback (the OpenSSL backend's)
+     */
+#ifdef USE_OPENSSL
+    s->ssl.fssl = va_arg(param, curl_ssl_ctx_callback);
+    break;
+#else
+    return CURLE_NOT_BUILT_IN;
+#endif
 
   case CURLOPT_SOCKOPTFUNCTION:
     /*

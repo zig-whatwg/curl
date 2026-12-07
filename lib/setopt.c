@@ -43,6 +43,7 @@
 #include "curl_trc.h"
 #include "hostip.h"
 #include "setopt.h"
+#include "http2.h"
 #include "altsvc.h"
 #include "hsts.h"
 #include "tftp.h"
@@ -443,6 +444,15 @@ static CURLcode setopt_bool(struct Curl_easy *data, CURLoption option,
      */
     s->reuse_forbid = enabled;
     break;
+#ifndef CURL_DISABLE_HTTP
+  case CURLOPT_HTTP1_CONNECTION_IN_PLACE:
+    /*
+     * A custom Connection: header goes out where it is in the list of
+     * custom headers, unless libcurl has tokens of its own to add to it.
+     */
+    s->http1_connection_in_place = enabled;
+    break;
+#endif
   case CURLOPT_FRESH_CONNECT:
     /*
      * This transfer shall not use a previously cached connection but
@@ -1289,6 +1299,31 @@ static CURLcode setopt_long(struct Curl_easy *data, CURLoption option,
     s->http_lenient = (unsigned char)arg;
     break;
 #endif
+  case CURLOPT_HTTP2_CONNECTION_WINDOW:
+#ifdef USE_HTTP2
+    /* a flow-control window is at most 2^31-1 (RFC 9113 6.9.1) */
+    if((arg < 0) || (arg > 0x7fffffffL))
+      return CURLE_BAD_FUNCTION_ARGUMENT;
+    s->http2_conn_window = (uint32_t)arg;
+    break;
+#else
+    return CURLE_NOT_BUILT_IN;
+#endif
+  case CURLOPT_STREAM_URGENCY:
+#if defined(USE_HTTP2) || defined(USE_HTTP3)
+    if(arg == -1) {
+      s->stream_urgency_set = FALSE;
+      break;
+    }
+    if((arg < 0) || (arg & ~(CURLURGENCY_INCREMENTAL | 7L)))
+      return CURLE_BAD_FUNCTION_ARGUMENT;
+    s->stream_urgency = (unsigned char)(arg & 7L);
+    s->stream_incremental = !!(arg & CURLURGENCY_INCREMENTAL);
+    s->stream_urgency_set = TRUE;
+    break;
+#else
+    return CURLE_NOT_BUILT_IN;
+#endif
   default:
     return CURLE_UNKNOWN_OPTION;
   }
@@ -1618,6 +1653,24 @@ static CURLcode cookiefile(struct Curl_easy *data, const char *ptr)
     data->cookies = NULL;
   }
   return CURLE_OK;
+}
+#endif
+
+#if defined(USE_HTTP2) || defined(USE_HTTP3)
+/* Whether `order` names the four request pseudo-header fields, each once:
+   m (:method), a (:authority), s (:scheme), p (:path). */
+static bool pseudo_order_valid(const char *order)
+{
+  const char *letters = "masp";
+  size_t i;
+  if(strlen(order) != 4)
+    return FALSE;
+  for(i = 0; i < 4; i++) {
+    const char *at = strchr(order, letters[i]);
+    if(!at || strchr(at + 1, letters[i]))
+      return FALSE;
+  }
+  return TRUE;
 }
 #endif
 
@@ -2292,6 +2345,30 @@ static CURLcode setopt_cptr(struct Curl_easy *data, CURLoption option,
      */
     if(Curl_ssl_supports(data, SSLSUPP_SIGNATURE_ALGORITHMS))
       return Curl_setstropt(&s->str[STRING_SSL_SIGNATURE_ALGORITHMS], ptr);
+    return CURLE_NOT_BUILT_IN;
+#endif
+  case CURLOPT_HTTP2_SETTINGS:
+#ifdef USE_NGHTTP2
+    /*
+     * The SETTINGS a new HTTP/2 connection sends: "id:value" entries
+     * separated by ';', in the order given. NULL restores libcurl's own.
+     */
+    if(ptr && !Curl_http2_settings_valid(ptr))
+      return CURLE_BAD_FUNCTION_ARGUMENT;
+    return Curl_setstropt(&s->str[STRING_HTTP2_SETTINGS], ptr);
+#else
+    return CURLE_NOT_BUILT_IN;
+#endif
+  case CURLOPT_HTTP2_PSEUDO_HEADER_ORDER:
+#if defined(USE_HTTP2) || defined(USE_HTTP3)
+    /*
+     * The order of a request's pseudo-header fields. NULL restores
+     * libcurl's own, "msap".
+     */
+    if(ptr && !pseudo_order_valid(ptr))
+      return CURLE_BAD_FUNCTION_ARGUMENT;
+    return Curl_setstropt(&s->str[STRING_HTTP2_PSEUDO_ORDER], ptr);
+#else
     return CURLE_NOT_BUILT_IN;
 #endif
 #ifdef USE_SSH

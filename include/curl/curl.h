@@ -2256,6 +2256,24 @@ typedef enum {
   /* parse HTTP/1 response headers leniently: a bitmask of CURLHTTPLENIENT_* */
   CURLOPT(CURLOPT_HTTP_LENIENT, CURLOPTTYPE_LONG, 329),
 
+  /* HTTP/2: the SETTINGS a new connection sends, "id:value" entries
+     separated by ';', in order */
+  CURLOPT(CURLOPT_HTTP2_SETTINGS, CURLOPTTYPE_STRINGPOINT, 330),
+
+  /* HTTP/2: the receive window of a new connection, in bytes */
+  CURLOPT(CURLOPT_HTTP2_CONNECTION_WINDOW, CURLOPTTYPE_LONG, 331),
+
+  /* HTTP/2 and HTTP/3: the order of the request pseudo-header fields, the
+     four letters m (:method), a (:authority), s (:scheme), p (:path) */
+  CURLOPT(CURLOPT_HTTP2_PSEUDO_HEADER_ORDER, CURLOPTTYPE_STRINGPOINT, 332),
+
+  /* HTTP/2 and HTTP/3: the transfer's RFC 9218 urgency (0-7), ORed with
+     CURLURGENCY_INCREMENTAL; -1 for none */
+  CURLOPT(CURLOPT_STREAM_URGENCY, CURLOPTTYPE_LONG, 333),
+
+  /* HTTP/1: send a custom Connection: header where it is in the list */
+  CURLOPT(CURLOPT_HTTP1_CONNECTION_IN_PLACE, CURLOPTTYPE_LONG, 334),
+
   /* Set the per-connection SSL callback function, currently only for the
      OpenSSL backend (BoringSSL, AWS-LC and OpenSSL alike): it must match the
      curl_ssl_ctx_callback prototype, and its second argument is the
@@ -2265,7 +2283,7 @@ typedef enum {
      ClientHello carries; its third argument is the CURLOPT_SSL_CTX_DATA
      pointer. The SSL stays libcurl's: the callback must not free it or keep
      it past its return. It returns CURLE_OK, or an error code, which fails
-     the connection with that code. (Numbers 330-339 are left for other
+     the connection with that code. (Numbers 335-339 are left for other
      Crane fork options.) */
   CURLOPT(CURLOPT_SSL_FUNCTION, CURLOPTTYPE_FUNCTIONPOINT, 340),
 
@@ -2349,6 +2367,10 @@ typedef enum {
 /* a single Content-Length value that is not a number is ignored, as if the
    header was absent */
 #define CURLHTTPLENIENT_BADCLEN (1L << 1)
+
+/* bit for the CURLOPT_STREAM_URGENCY option: the response is useful as it
+   arrives (RFC 9218 incremental) */
+#define CURLURGENCY_INCREMENTAL (1L << 8)
 
 /*
  * Public API enums for RTSP requests

@@ -46,6 +46,7 @@
 #include "transfer.h"
 #include "bufref.h"
 #include "curlx/dynbuf.h"
+#include "curlx/strparse.h"
 #include "headers.h"
 
 #if (NGHTTP2_VERSION_NUM < 0x010c00)
@@ -91,8 +92,11 @@
  * is blocked from sending us any data. See #10988 for an issue with this. */
 #define HTTP2_HUGE_WINDOW_SIZE (100 * H2_STREAM_WINDOW_SIZE_MAX)
 
-#define H2_SETTINGS_IV_LEN 3
-#define H2_BINSETTINGS_LEN 80
+#define H2_SETTINGS_IV_LEN 16
+#define H2_BINSETTINGS_LEN (6 * H2_SETTINGS_IV_LEN)
+
+/* RFC 9218 urgencies, 0 (most urgent) to 7 */
+#define H2_URGENCY_LEVELS 8
 
 struct cf_h2_ctx {
   nghttp2_session *h2;
@@ -107,7 +111,12 @@ struct cf_h2_ctx {
   struct uint_hash streams; /* hash of `data->mid` to `h2_stream_ctx` */
   size_t drain_total; /* sum of all stream's UrlState drain */
   uint32_t initial_win_size; /* current initial window size (settings) */
+  uint32_t stream_win_max; /* the largest a stream's receive window grows */
+  uint32_t conn_win; /* the connection's receive window */
   uint32_t max_concurrent_streams;
+  /* the open streams sent with an urgency, newest last, per urgency
+     (CURLOPT_STREAM_URGENCY, h2_urgency_parent) */
+  struct h2_stream_ctx *urgency_tail[H2_URGENCY_LEVELS];
   uint32_t goaway_error;        /* goaway error code from server */
   int32_t remote_max_sid;       /* max id processed by server */
   int32_t local_max_sid;        /* max id processed by us */
@@ -118,6 +127,7 @@ struct cf_h2_ctx {
   BIT(sent_goaway);
   BIT(enable_push);
   BIT(nw_out_blocked);
+  BIT(custom_settings); /* the SETTINGS are CURLOPT_HTTP2_SETTINGS' */
 };
 
 /* How to access `call_data` from a cf_h2 filter */
@@ -135,6 +145,8 @@ static void cf_h2_ctx_init(struct cf_h2_ctx *ctx, bool via_h1_upgrade)
   Curl_uint32_hash_init(&ctx->streams, 63, h2_stream_hash_free);
   ctx->remote_max_sid = 2147483647;
   ctx->via_h1_upgrade = via_h1_upgrade;
+  ctx->stream_win_max = H2_STREAM_WINDOW_SIZE_MAX;
+  ctx->conn_win = HTTP2_HUGE_WINDOW_SIZE;
   ctx->initialized = TRUE;
 }
 
@@ -171,10 +183,60 @@ static uint32_t cf_h2_initial_win_size(struct Curl_easy *data)
   return H2_STREAM_WINDOW_SIZE_INITIAL;
 }
 
+/* Parse a CURLOPT_HTTP2_SETTINGS string: "id:value" entries separated by
+   ';', in the order they are to be sent. Returns how many it holds, or -1
+   when it is malformed or holds more than `ivmax`. */
+static int h2_parse_settings(const char *str, nghttp2_settings_entry *iv,
+                             size_t ivmax)
+{
+  const char *p = str;
+  size_t n = 0;
+  while(*p) {
+    curl_off_t id, value;
+    if((n == ivmax) || curlx_str_number(&p, &id, 0xffff) ||
+       curlx_str_single(&p, ':') ||
+       curlx_str_number(&p, &value, 0xffffffff))
+      return -1;
+    iv[n].settings_id = (int32_t)id;
+    iv[n].value = (uint32_t)value;
+    n++;
+    if(*p && curlx_str_single(&p, ';'))
+      return -1;
+  }
+  return (int)n;
+}
+
+bool Curl_http2_settings_valid(const char *str)
+{
+  nghttp2_settings_entry iv[H2_SETTINGS_IV_LEN];
+  return h2_parse_settings(str, iv, H2_SETTINGS_IV_LEN) >= 0;
+}
+
 static size_t populate_settings(nghttp2_settings_entry *iv,
                                   struct Curl_easy *data,
                                   struct cf_h2_ctx *ctx)
 {
+  const char *custom = data->set.str[STRING_HTTP2_SETTINGS];
+  if(custom) {
+    int n = h2_parse_settings(custom, iv, H2_SETTINGS_IV_LEN);
+    if(n >= 0) {
+      /* A stream's receive window is the INITIAL_WINDOW_SIZE these name
+         (65535 when they name none, RFC 9113 6.5.2), and stays so. */
+      uint32_t win = NGHTTP2_INITIAL_WINDOW_SIZE;
+      int i;
+      for(i = 0; i < n; i++) {
+        if(iv[i].settings_id == NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE)
+          win = iv[i].value;
+      }
+      if(ctx) {
+        ctx->custom_settings = TRUE;
+        ctx->initial_win_size = win;
+        ctx->stream_win_max = win;
+      }
+      return (size_t)n;
+    }
+  }
+
   iv[0].settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS;
   iv[0].value = Curl_multi_max_concurrent_streams(data->multi);
 
@@ -237,6 +299,10 @@ struct h2_stream_ctx {
   CURLcode xfer_result; /* Result of writing out response */
   int32_t local_window_size; /* the local recv window size */
   int32_t id; /* HTTP/2 protocol identifier for stream */
+  /* its neighbors in its urgency's list of open streams (urgency_tail) */
+  struct h2_stream_ctx *urgency_prev;
+  struct h2_stream_ctx *urgency_next;
+  unsigned char urgency;
   BIT(resp_hds_complete); /* we have a complete, final response */
   BIT(closed); /* TRUE on stream close */
   BIT(reset);  /* TRUE on stream reset */
@@ -245,6 +311,7 @@ struct h2_stream_ctx {
   BIT(body_eos);    /* the complete body has been added to `sendbuf` and
                      * is being/has been processed from there. */
   BIT(write_paused);  /* stream write is paused */
+  BIT(urgency_listed); /* in its urgency's list of open streams */
 };
 
 #define H2_STREAM_CTX(ctx, data)                                        \
@@ -255,7 +322,6 @@ static struct h2_stream_ctx *h2_stream_ctx_create(struct cf_h2_ctx *ctx)
 {
   struct h2_stream_ctx *stream;
 
-  (void)ctx;
   stream = curlx_calloc(1, sizeof(*stream));
   if(!stream)
     return NULL;
@@ -270,7 +336,8 @@ static struct h2_stream_ctx *h2_stream_ctx_create(struct cf_h2_ctx *ctx)
   stream->closed = FALSE;
   stream->close_handled = FALSE;
   stream->error = NGHTTP2_NO_ERROR;
-  stream->local_window_size = H2_STREAM_WINDOW_SIZE_INITIAL;
+  stream->local_window_size = ctx->custom_settings ?
+    (int32_t)ctx->initial_win_size : H2_STREAM_WINDOW_SIZE_INITIAL;
   stream->nrcvd_data = 0;
   return stream;
 }
@@ -304,17 +371,17 @@ static void h2_stream_hash_free(unsigned int id, void *stream)
 static int32_t cf_h2_get_desired_local_win(struct Curl_cfilter *cf,
                                            struct Curl_easy *data)
 {
+  struct cf_h2_ctx *ctx = cf->ctx;
   curl_off_t avail = Curl_rlimit_avail(&data->progress.dl.rlimit,
                                        Curl_pgrs_now(data));
 
-  (void)cf;
   if(avail < CURL_OFF_T_MAX) { /* limit in place */
     if(avail <= 0)
       return 0;
     else if(avail < INT32_MAX)
       return (int32_t)avail;
   }
-  return H2_STREAM_WINDOW_SIZE_MAX;
+  return (int32_t)ctx->stream_win_max;
 }
 
 static CURLcode cf_h2_update_local_win(struct Curl_cfilter *cf,
@@ -378,6 +445,63 @@ static CURLcode cf_h2_update_local_win(struct Curl_cfilter *cf,
 }
 #endif /* !NGHTTP2_HAS_SET_LOCAL_WINDOW_SIZE */
 
+/*
+ * RFC 7540 priority signals from an RFC 9218 urgency (CURLOPT_STREAM_URGENCY)
+ * the way Chromium makes them (net/spdy/http2_priority_dependencies.cc,
+ * Http2PriorityDependencies::OnStreamCreation; BSD-3-Clause, the algorithm
+ * reproduced): the open streams form one chain, a new stream depending
+ * exclusively on the newest open stream of the least urgent urgency at or
+ * above its own, or on none (0); weight Spdy3PriorityToHttp2Weight's,
+ * 256, 220, 183, 147, 110, 74, 37, 1 for urgencies 0 to 7.
+ */
+static int32_t h2_urgency_parent(struct cf_h2_ctx *ctx,
+                                 unsigned char urgency)
+{
+  int u;
+  for(u = urgency; u >= 0; --u) {
+    if(ctx->urgency_tail[u])
+      return ctx->urgency_tail[u]->id;
+  }
+  return 0;
+}
+
+static int32_t h2_urgency_weight(unsigned char urgency)
+{
+  /* (int)(255.9 / 7 * (7 - urgency)) + 1, in integers */
+  return (int32_t)((2559 * (7 - (int)urgency)) / 70) + 1;
+}
+
+static void h2_urgency_add(struct cf_h2_ctx *ctx,
+                           struct h2_stream_ctx *stream,
+                           unsigned char urgency)
+{
+  DEBUGASSERT(urgency < H2_URGENCY_LEVELS);
+  DEBUGASSERT(!stream->urgency_listed);
+  stream->urgency = urgency;
+  stream->urgency_prev = ctx->urgency_tail[urgency];
+  stream->urgency_next = NULL;
+  if(stream->urgency_prev)
+    stream->urgency_prev->urgency_next = stream;
+  ctx->urgency_tail[urgency] = stream;
+  stream->urgency_listed = TRUE;
+}
+
+/* The stream is closed or gone: it is no stream's parent any more. */
+static void h2_urgency_remove(struct cf_h2_ctx *ctx,
+                              struct h2_stream_ctx *stream)
+{
+  if(!stream->urgency_listed)
+    return;
+  if(stream->urgency_prev)
+    stream->urgency_prev->urgency_next = stream->urgency_next;
+  if(stream->urgency_next)
+    stream->urgency_next->urgency_prev = stream->urgency_prev;
+  else
+    ctx->urgency_tail[stream->urgency] = stream->urgency_prev;
+  stream->urgency_prev = stream->urgency_next = NULL;
+  stream->urgency_listed = FALSE;
+}
+
 static CURLcode http2_data_setup(struct Curl_cfilter *cf,
                                  struct Curl_easy *data,
                                  struct h2_stream_ctx **pstream)
@@ -437,6 +561,7 @@ static void http2_data_done(struct Curl_cfilter *cf, struct Curl_easy *data)
     }
   }
 
+  h2_urgency_remove(ctx, stream);
   Curl_uint32_hash_remove(&ctx->streams, data->mid);
 }
 
@@ -458,6 +583,11 @@ static int h2_client_new(struct Curl_cfilter *cf,
   /* turn off RFC 9113 leading and trailing white spaces validation against
      HTTP field value. */
   nghttp2_option_set_no_rfc9113_leading_and_trailing_ws_validation(o, 1);
+#endif
+#ifdef NGHTTP2_HAS_SEND_RFC7540_PRIORITIES
+  /* send the priority CURLOPT_STREAM_WEIGHT, CURLOPT_STREAM_DEPENDS(_E) and
+     CURLOPT_STREAM_URGENCY give in the HEADERS frame opening the stream */
+  nghttp2_option_set_send_rfc7540_priorities(o, 1);
 #endif
   rc = nghttp2_session_client_new3(&ctx->h2, cbs, cf, o, &mem);
   nghttp2_option_del(o);
@@ -592,8 +722,10 @@ static CURLcode cf_h2_ctx_open(struct Curl_cfilter *cf,
     }
   }
 
+  if(data->set.http2_conn_window)
+    ctx->conn_win = data->set.http2_conn_window;
   rc = nghttp2_session_set_local_window_size(ctx->h2, NGHTTP2_FLAG_NONE, 0,
-                                             HTTP2_HUGE_WINDOW_SIZE);
+                                             (int32_t)ctx->conn_win);
   if(rc) {
     failf(data, "nghttp2_session_set_local_window_size() failed: %s(%d)",
           nghttp2_strerror(rc), rc);
@@ -1491,6 +1623,7 @@ static int on_stream_close(nghttp2_session *session, int32_t stream_id,
   if(stream->error) {
     stream->reset = TRUE;
   }
+  h2_urgency_remove(ctx, stream);
 
   if(stream->error)
     CURL_TRC_CF(data_s, cf, "[%d] RESET: %s (err %d)",
@@ -1938,11 +2071,21 @@ static void h2_pri_spec(struct cf_h2_ctx *ctx,
                         nghttp2_priority_spec *pri_spec)
 {
   struct Curl_data_priority *prio = &data->set.priority;
-  struct h2_stream_ctx *depstream = H2_STREAM_CTX(ctx, prio->parent);
-  int32_t depstream_id = depstream ? depstream->id : 0;
-  nghttp2_priority_spec_init(pri_spec, depstream_id,
-                             sweight_wanted(data),
-                             data->set.priority.exclusive);
+  if(data->set.stream_urgency_set) {
+    /* CURLOPT_STREAM_URGENCY: the chain of open streams */
+    nghttp2_priority_spec_init(pri_spec,
+                               h2_urgency_parent(ctx,
+                                                 data->set.stream_urgency),
+                               h2_urgency_weight(data->set.stream_urgency),
+                               1);
+  }
+  else {
+    struct h2_stream_ctx *depstream = H2_STREAM_CTX(ctx, prio->parent);
+    int32_t depstream_id = depstream ? depstream->id : 0;
+    nghttp2_priority_spec_init(pri_spec, depstream_id,
+                               sweight_wanted(data),
+                               data->set.priority.exclusive);
+  }
   data->state.priority = *prio;
 }
 
@@ -2172,7 +2315,7 @@ out:
               nghttp2_session_get_stream_effective_local_window_size(
                 ctx->h2, stream->id),
               nghttp2_session_get_local_window_size(ctx->h2),
-              HTTP2_HUGE_WINDOW_SIZE);
+              ctx->conn_win);
 
   CF_DATA_RESTORE(cf, save);
   return result;
@@ -2279,9 +2422,10 @@ static CURLcode h2_submit(struct h2_stream_ctx **pstream,
     CURL_TRC_CF(data, cf, "send request NOT allowed (via nghttp2)");
 
   /* Check the initial windows size of the transfer (rate-limits?) and
-   * send an updated settings on changes from previous value. */
+   * send an updated settings on changes from previous value. Not when
+   * CURLOPT_HTTP2_SETTINGS gave the SETTINGS. */
   initial_win_size = cf_h2_initial_win_size(data);
-  if(initial_win_size != ctx->initial_win_size) {
+  if(!ctx->custom_settings && (initial_win_size != ctx->initial_win_size)) {
     result = cf_h2_update_settings(ctx, initial_win_size);
     if(result)
       goto out;
@@ -2333,6 +2477,8 @@ static CURLcode h2_submit(struct h2_stream_ctx **pstream,
 #endif
 
   stream->id = stream_id;
+  if(data->set.stream_urgency_set)
+    h2_urgency_add(ctx, stream, data->set.stream_urgency);
 
   body = (const char *)buf + *pnwritten;
   bodylen = len - *pnwritten;

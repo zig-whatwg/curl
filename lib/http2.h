@@ -44,6 +44,9 @@ bool Curl_h2_http_1_1_error(struct Curl_easy *data);
 
 bool Curl_http2_may_switch(struct Curl_easy *data);
 
+/* whether a CURLOPT_HTTP2_SETTINGS string is well-formed */
+bool Curl_http2_settings_valid(const char *str);
+
 CURLcode Curl_http2_switch(struct Curl_easy *data);
 
 CURLcode Curl_http2_switch_at(struct Curl_cfilter *cf, struct Curl_easy *data);
@@ -67,6 +70,7 @@ extern struct Curl_cftype Curl_cft_nghttp2;
 #define Curl_http2_switch(a)              CURLE_UNSUPPORTED_PROTOCOL
 #define Curl_http2_upgrade(a, b, c, d, e) CURLE_UNSUPPORTED_PROTOCOL
 #define Curl_h2_http_1_1_error(x)         0
+#define Curl_http2_settings_valid(x)      FALSE
 #endif
 
 #endif /* HEADER_CURL_HTTP2_H */

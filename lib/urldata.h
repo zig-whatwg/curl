@@ -1264,6 +1264,8 @@ enum dupstring {
   STRING_ECH_CONFIG,            /* CURLOPT_ECH_CONFIG */
   STRING_ECH_PUBLIC,            /* CURLOPT_ECH_PUBLIC */
   STRING_SSL_SIGNATURE_ALGORITHMS, /* CURLOPT_SSL_SIGNATURE_ALGORITHMS */
+  STRING_HTTP2_SETTINGS,        /* CURLOPT_HTTP2_SETTINGS */
+  STRING_HTTP2_PSEUDO_ORDER,    /* CURLOPT_HTTP2_PSEUDO_HEADER_ORDER */
 
   /* -- end of null-terminated strings -- */
 
@@ -1433,6 +1435,10 @@ struct UserDefined {
 
 #if defined(USE_HTTP2) || defined(USE_HTTP3)
   struct Curl_data_priority priority;
+  unsigned char stream_urgency; /* CURLOPT_STREAM_URGENCY: 0-7 */
+#endif
+#ifdef USE_HTTP2
+  uint32_t http2_conn_window; /* CURLOPT_HTTP2_CONNECTION_WINDOW, 0: default */
 #endif
   curl_resolver_start_callback resolver_start; /* optional callback called
                                                   before resolver start */
@@ -1541,6 +1547,11 @@ struct UserDefined {
 #endif
   BIT(http_fail_on_error);  /* fail on HTTP error codes >= 400 */
   BIT(http_keep_sending_on_error); /* for HTTP status codes >= 300 */
+#if defined(USE_HTTP2) || defined(USE_HTTP3)
+  BIT(stream_urgency_set); /* CURLOPT_STREAM_URGENCY was set */
+  BIT(stream_incremental); /* ... with CURLURGENCY_INCREMENTAL */
+#endif
+  BIT(http1_connection_in_place); /* CURLOPT_HTTP1_CONNECTION_IN_PLACE */
   BIT(http_transfer_encoding); /* request compressed HTTP transfer-encoding */
   BIT(allow_auth_to_other_hosts);
   BIT(include_header); /* include received protocol headers in data output */

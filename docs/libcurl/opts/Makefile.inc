@@ -215,7 +215,11 @@ man_MANS =                                      \
   CURLOPT_HSTSWRITEDATA.3                       \
   CURLOPT_HSTSWRITEFUNCTION.3                   \
   CURLOPT_HTTP09_ALLOWED.3                      \
+  CURLOPT_HTTP1_CONNECTION_IN_PLACE.3           \
   CURLOPT_HTTP200ALIASES.3                      \
+  CURLOPT_HTTP2_CONNECTION_WINDOW.3             \
+  CURLOPT_HTTP2_PSEUDO_HEADER_ORDER.3           \
+  CURLOPT_HTTP2_SETTINGS.3                      \
   CURLOPT_HTTP_CONTENT_DECODING.3               \
   CURLOPT_HTTP_LENIENT.3                        \
   CURLOPT_HTTP_TRANSFER_DECODING.3              \
@@ -392,6 +396,7 @@ man_MANS =                                      \
   CURLOPT_STDERR.3                              \
   CURLOPT_STREAM_DEPENDS.3                      \
   CURLOPT_STREAM_DEPENDS_E.3                    \
+  CURLOPT_STREAM_URGENCY.3                      \
   CURLOPT_STREAM_WEIGHT.3                       \
   CURLOPT_SUPPRESS_CONNECT_HEADERS.3            \
   CURLOPT_TCP_FASTOPEN.3                        \

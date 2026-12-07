@@ -1646,6 +1646,17 @@ static const char *get_http_string(int httpversion)
   }
 }
 
+/* Whether CURLOPT_HTTP1_CONNECTION_IN_PLACE applies to this request: an
+   HTTP/1 request to which libcurl adds no Connection token of its own (TE,
+   Upgrade, HTTP2-Settings), so a custom Connection: header goes out as it
+   is, where it is in the list. */
+static bool http_connection_in_place(struct Curl_easy *data, int httpversion)
+{
+  return data->set.http1_connection_in_place && (httpversion < 20) &&
+         !data->state.http_hd_te && !data->state.http_hd_upgrade &&
+         !data->state.http_hd_h2_settings;
+}
+
 CURLcode Curl_add_custom_headers(struct Curl_easy *data,
                                  bool is_connect, int httpversion,
                                  struct dynbuf *req)
@@ -1741,7 +1752,8 @@ CURLcode Curl_add_custom_headers(struct Curl_easy *data,
                  we will force length zero then */
               curlx_str_casecompare(&name, "Content-Length"))
         ;
-      else if(curlx_str_casecompare(&name, "Connection"))
+      else if(curlx_str_casecompare(&name, "Connection") &&
+              (is_connect || !http_connection_in_place(data, httpversion)))
         /* Connection headers are handled specially */
         ;
       else if((httpversion >= 20) &&
@@ -2687,13 +2699,18 @@ static CURLcode http_check_new_conn(struct Curl_easy *data)
 }
 
 static CURLcode http_add_connection_hd(struct Curl_easy *data,
-                                       struct dynbuf *req)
+                                       struct dynbuf *req,
+                                       unsigned char httpversion)
 {
   struct curl_slist *head;
   const char *sep = "Connection: ";
   CURLcode result = CURLE_OK;
   size_t rlen = curlx_dyn_len(req);
   bool skip;
+
+  /* CURLOPT_HTTP1_CONNECTION_IN_PLACE: the custom headers carried it */
+  if(http_connection_in_place(data, httpversion))
+    return CURLE_OK;
 
   /* Add the 1st custom "Connection: " header, if there is one */
   for(head = data->set.headers; head; head = head->next) {
@@ -2916,7 +2933,7 @@ static CURLcode http_add_hd(struct Curl_easy *data,
     break;
 
   case H1_HD_CONNECTION: {
-    result = http_add_connection_hd(data, req);
+    result = http_add_connection_hd(data, req, httpversion);
     break;
   }
 
@@ -4870,7 +4887,7 @@ static bool http_TE_has_token(const char *fvalue, const char *token)
 CURLcode Curl_http_req_to_h2(struct dynhds *h2_headers,
                              struct httpreq *req, struct Curl_easy *data)
 {
-  const char *scheme = NULL, *authority = NULL;
+  const char *scheme = NULL, *authority = NULL, *order;
   struct dynhds_entry *e;
   size_t i;
   CURLcode result;
@@ -4904,19 +4921,37 @@ CURLcode Curl_http_req_to_h2(struct dynhds *h2_headers,
 
   Curl_dynhds_reset(h2_headers);
   Curl_dynhds_set_opts(h2_headers, DYNHDS_OPT_LOWERCASE);
-  result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_METHOD),
-                           req->method, strlen(req->method));
-  if(!result && scheme) {
-    result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_SCHEME),
-                             scheme, strlen(scheme));
-  }
-  if(!result && authority) {
-    result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_AUTHORITY),
-                             authority, strlen(authority));
-  }
-  if(!result && req->path) {
-    result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_PATH),
-                             req->path, strlen(req->path));
+  /* The pseudo-header fields, in CURLOPT_HTTP2_PSEUDO_HEADER_ORDER's order:
+     m(ethod), a(uthority), s(cheme), p(ath). */
+  order = data->set.str[STRING_HTTP2_PSEUDO_ORDER];
+  if(!order)
+    order = "msap";
+  result = CURLE_OK;
+  for(; !result && *order; ++order) {
+    switch(*order) {
+    case 'm':
+      result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_METHOD),
+                               req->method, strlen(req->method));
+      break;
+    case 's':
+      if(scheme)
+        result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_SCHEME),
+                                 scheme, strlen(scheme));
+      break;
+    case 'a':
+      if(authority)
+        result = Curl_dynhds_add(h2_headers,
+                                 STRCONST(HTTP_PSEUDO_AUTHORITY),
+                                 authority, strlen(authority));
+      break;
+    case 'p':
+      if(req->path)
+        result = Curl_dynhds_add(h2_headers, STRCONST(HTTP_PSEUDO_PATH),
+                                 req->path, strlen(req->path));
+      break;
+    default:
+      break;
+    }
   }
   for(i = 0; !result && i < Curl_dynhds_count(&req->headers); ++i) {
     e = Curl_dynhds_getn(&req->headers, i);
@@ -4932,6 +4967,31 @@ CURLcode Curl_http_req_to_h2(struct dynhds *h2_headers,
                                e->value, e->valuelen);
     }
   }
+
+#if defined(USE_HTTP2) || defined(USE_HTTP3)
+  /* RFC 9218's priority field from CURLOPT_STREAM_URGENCY, last, unless the
+     request carries one of its own. Its defaults, u=3 and not incremental,
+     are not written (RFC 9218 4); with both, there is no field. */
+  if(!result && data->set.stream_urgency_set &&
+     !Curl_dynhds_get(h2_headers, STRCONST("priority"))) {
+    char value[8];
+    size_t n = 0;
+    if(data->set.stream_urgency != 3) {
+      value[n++] = 'u';
+      value[n++] = '=';
+      value[n++] = (char)('0' + data->set.stream_urgency);
+    }
+    if(data->set.stream_incremental) {
+      if(n) {
+        value[n++] = ',';
+        value[n++] = ' ';
+      }
+      value[n++] = 'i';
+    }
+    if(n)
+      result = Curl_dynhds_add(h2_headers, STRCONST("priority"), value, n);
+  }
+#endif
 
   return result;
 }
